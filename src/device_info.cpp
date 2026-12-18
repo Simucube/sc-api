@@ -1,10 +1,12 @@
 #include "sc-api/device_info.h"
 
+#include <algorithm>
 #include <cassert>
 #include <charconv>
 #include <cstdint>
 
 #include "device_info_internal.h"
+#include "sc-api/touch_areas.h"
 #include "sc-api/util/bson_reader.h"
 
 namespace sc_api::detail {
@@ -102,7 +104,7 @@ ScreenFeedback ScreenFeedback::fromFeedback(const Feedback& fb) {
         return result;
     }
 
-    // Each tryFindAndGet scans the whole parameters sub-doc, so key order is irrelevant —
+    // Each tryFindAndGet scans the whole parameters sub-doc, so key order is irrelevant -
     // same idiom as DeviceInfo::Data::parse.
     util::BsonReader r(fb.parameters);
 
@@ -121,6 +123,12 @@ ScreenFeedback ScreenFeedback::fromFeedback(const Feedback& fb) {
         if (auto parsed = dashPixelFormatFromString(pixel_format)) {
             result.pixel_format = *parsed;
         }
+    }
+
+    int32_t max_mouse_suppressed_areas = 0;
+    if (r.tryFindAndGet("max_mouse_suppressed_areas", max_mouse_suppressed_areas)) {
+        result.max_mouse_suppressed_areas = static_cast<uint16_t>(
+            std::clamp(max_mouse_suppressed_areas, 0, static_cast<int32_t>(k_max_mouse_suppressed_areas)));
     }
 
     return result;
@@ -152,7 +160,7 @@ static std::vector<Control> parseControls(util::BsonReader& r) {
             if (e == E::ELEMENT_STR) {
                 if (r.key() == "name") {
                     c.name = r.stringValue();
-                } else if (r.key() == "role") {
+                } else if (r.key() == "type") {
                     c.type = controlTypeFromString(r.stringValue());
                 } else if (r.key() == "parent") {
                     c.parent_id = r.stringValue();
@@ -209,6 +217,8 @@ static std::vector<Input> parseInputs(util::BsonReader& r, DeviceSessionId this_
                     c.type = inputTypeFromString(r.stringValue());
                 } else if (r.key() == "control") {
                     c.control = r.stringValue();
+                } else if (r.key() == "direction") {
+                    c.direction = hatDirectionFromString(r.stringValue());
                 }
             } else if (e == E::ELEMENT_I32 || e == E::ELEMENT_I64) {
                 if (r.key() == "event_id") {
@@ -354,8 +364,52 @@ static std::vector<HidButtonInput> parseHidButtonInputs(util::BsonReader& r) {
     return buttons;
 }
 
-static std::pair<std::vector<HidAxisInput>, std::vector<HidButtonInput>> parseHidInputs(util::BsonReader& r) {
-    std::pair<std::vector<HidAxisInput>, std::vector<HidButtonInput>> hid_inputs;
+static std::vector<HidHatInput> parseHidHatInputs(util::BsonReader& r) {
+    using E = util::BsonReader::ElementType;
+    std::vector<HidHatInput> hats;
+    while (true) {
+        E e = r.next();
+        if (util::BsonReader::isEndOrError(e)) break;
+        if (e != E::ELEMENT_DOC) continue;
+
+        HidHatInput hat;
+
+        r.beginSub();
+        while (true) {
+            e = r.next();
+            if (util::BsonReader::isEndOrError(e)) break;
+
+            if (e == E::ELEMENT_STR && r.key() == "mode") {
+                // An unknown mode keeps the default, which reports the fewest directions
+                if (const std::optional<HatMode> mode = hatModeFromString(r.stringValue())) {
+                    hat.mode = *mode;
+                }
+            } else if (e == E::ELEMENT_ARRAY && r.key() == "directions") {
+                r.beginSub();
+                std::vector<HidButtonInput> directions = parseHidButtonInputs(r);
+                r.endSub();
+                for (std::size_t i = 0; i < directions.size() && i < hat.directions.size(); ++i) {
+                    hat.directions[i] = std::move(directions[i]);
+                }
+            }
+        }
+        r.endSub();
+        hats.push_back(std::move(hat));
+    }
+
+    return hats;
+}
+
+namespace {
+struct HidInputs {
+    std::vector<HidAxisInput>   axis;
+    std::vector<HidButtonInput> buttons;
+    std::vector<HidHatInput>    hats;
+};
+}  // namespace
+
+static HidInputs parseHidInputs(util::BsonReader& r) {
+    HidInputs hid_inputs;
 
     using E = util::BsonReader::ElementType;
     while (true) {
@@ -365,11 +419,15 @@ static std::pair<std::vector<HidAxisInput>, std::vector<HidButtonInput>> parseHi
         if (e == E::ELEMENT_ARRAY) {
             if (r.key() == "axis") {
                 r.beginSub();
-                hid_inputs.first = parseHidAxisInputs(r);
+                hid_inputs.axis = parseHidAxisInputs(r);
                 r.endSub();
             } else if (r.key() == "buttons") {
                 r.beginSub();
-                hid_inputs.second = parseHidButtonInputs(r);
+                hid_inputs.buttons = parseHidButtonInputs(r);
+                r.endSub();
+            } else if (r.key() == "hats") {
+                r.beginSub();
+                hid_inputs.hats = parseHidHatInputs(r);
                 r.endSub();
             }
         }
@@ -389,6 +447,9 @@ bool DeviceInfo::Data::parse(const uint8_t* bson) {
     session_id_.id = this_device_id;
     uid_           = uid;
 
+    // The lookups leave the reader on the key they found: the loop has to see the keys before it too
+    r.seekBegin();
+
     UsbDeviceInfo usb_info{};
     while (true) {
         E e = r.next();
@@ -403,9 +464,10 @@ bool DeviceInfo::Data::parse(const uint8_t* bson) {
             } else if (r.key() == "feedback") {
                 feedbacks_ = parseFeedbacks(r);
             } else if (r.key() == "hid_input") {
-                auto [axis, buttons] = parseHidInputs(r);
-                hid_axis_            = std::move(axis);
-                hid_buttons_         = std::move(buttons);
+                HidInputs hid_inputs = parseHidInputs(r);
+                hid_axis_            = std::move(hid_inputs.axis);
+                hid_buttons_         = std::move(hid_inputs.buttons);
+                hid_hats_            = std::move(hid_inputs.hats);
             }
             r.endSub();
         } else if (e == E::ELEMENT_STR) {

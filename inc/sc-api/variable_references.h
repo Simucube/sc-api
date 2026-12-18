@@ -57,6 +57,11 @@ inline constexpr DeviceVariableReference<float> analog_input[4]{
 inline constexpr DeviceVariableReference<uint32_t> digital_inputs[4]{
     {"ww.digital_inputs0"}, {"ww.digital_inputs1"}, {"ww.digital_inputs2"}, {"ww.digital_inputs3"}};
 
+/** Inputs that the wheel sends as hat directions, one variable per hat: bit D is the device_info::HatDirection with
+ *  value D. digital_inputs holds the inputs that the wheel sends as buttons. */
+inline constexpr DeviceVariableReference<uint8_t> hat_inputs[4]{
+    {"ww.hat_inputs0"}, {"ww.hat_inputs1"}, {"ww.hat_inputs2"}, {"ww.hat_inputs3"}};
+
 inline constexpr DeviceVariableReference<float> bite_point{"ww.bite_point"};
 
 }  // namespace wirelesswheel
@@ -68,8 +73,27 @@ inline constexpr DeviceVariableReference<bool> connected{"connected"};
 inline constexpr DeviceVariableReference<float> analog_input[4]{
     {"analog_input0"}, {"analog_input1"}, {"analog_input2"}, {"analog_input3"}};
 
+/** Raw ADC values of the analog inputs, before calibration */
+inline constexpr DeviceVariableReference<uint16_t> analog_input_raw[4]{
+    {"analog_input_raw0"}, {"analog_input_raw1"}, {"analog_input_raw2"}, {"analog_input_raw3"}};
+
+/** Raw ADC values of the analog-to-digital channels */
+inline constexpr DeviceVariableReference<uint16_t> analog_to_digital_raw[4]{
+    {"analog_to_digital_raw0"}, {"analog_to_digital_raw1"}, {"analog_to_digital_raw2"}, {"analog_to_digital_raw3"}};
+
+/** Raw ADC values of the analog-to-digital n-state channels */
+inline constexpr DeviceVariableReference<uint16_t> analog_to_digital_n_state_raw[4]{{"analog_to_digital_n_state_raw0"},
+                                                                                    {"analog_to_digital_n_state_raw1"},
+                                                                                    {"analog_to_digital_n_state_raw2"},
+                                                                                    {"analog_to_digital_n_state_raw3"}};
+
 inline constexpr DeviceVariableReference<uint32_t> digital_inputs[4]{
     {"digital_inputs0"}, {"digital_inputs1"}, {"digital_inputs2"}, {"digital_inputs3"}};
+
+/** Inputs that the wheel sends as hat directions, one variable per hat: bit D is the device_info::HatDirection with
+ *  value D. digital_inputs holds the inputs that the wheel sends as buttons. */
+inline constexpr DeviceVariableReference<uint8_t> hat_inputs[4]{
+    {"hat_inputs0"}, {"hat_inputs1"}, {"hat_inputs2"}, {"hat_inputs3"}};
 
 inline constexpr DeviceVariableReference<float> bite_point{"bite_point"};
 

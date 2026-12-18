@@ -6,6 +6,8 @@
 #include <nanobind/stl/string.h>
 #include <sc-api/device_info.h>
 
+#include <cstddef>
+#include <optional>
 #include <string>
 
 #include "bind_util.h"
@@ -19,8 +21,11 @@ using sc_api::device_info::DeviceInfo;
 using sc_api::device_info::DeviceInfoPtr;
 using sc_api::device_info::Feedback;
 using sc_api::device_info::FullInfo;
+using sc_api::device_info::HatDirection;
+using sc_api::device_info::HatMode;
 using sc_api::device_info::HidAxisInput;
 using sc_api::device_info::HidButtonInput;
+using sc_api::device_info::HidHatInput;
 using sc_api::device_info::Input;
 using sc_api::device_info::InputMapping;
 using sc_api::device_info::RgbLightFeedback;
@@ -104,6 +109,17 @@ void bind_device_info(nb::module_& m) {
 
     // --- Input ---
 
+    nb::enum_<HatDirection>(m, "HatDirection",
+                            "Direction of a directional control or of a HID hat switch, in compass order.")
+        .value("up", HatDirection::up)
+        .value("up_right", HatDirection::up_right)
+        .value("right", HatDirection::right)
+        .value("down_right", HatDirection::down_right)
+        .value("down", HatDirection::down)
+        .value("down_left", HatDirection::down_left)
+        .value("left", HatDirection::left)
+        .value("up_left", HatDirection::up_left);
+
     nb::class_<Input>(m, "Input", "An input channel of a control, representing one measurable signal.")
         .def_prop_ro(
             "id", [](const Input& self) { return std::string(self.id); }, "Unique identifier for this input.")
@@ -126,8 +142,16 @@ void bind_device_info(nb::module_& m) {
             "End of the raw value range reported by this input.")
         .def_prop_ro(
             "event_id", [](const Input& self) { return self.event_id; },
-            "Id of this input in the C++ input event stream (sc_api::InputEvent::input_id), or None if the stream "
-            "does not report it. The stream has no Python binding.")
+            "Id of this input in the input event stream (``InputEvent.input_id`` of a button event), or None if the "
+            "stream does not report it. The value is the source id of the input: the number that the device sends "
+            "for it, before the user's mapping to a HID input. ``decode_source_id`` reads it. The state of the input "
+            "is the bit variable that ``variable`` names.")
+        .def_prop_ro(
+            "direction", [](const Input& self) { return self.direction; },
+            "``HatDirection`` that this input is on its control. Set only for an input of a directional control "
+            "(``ControlType.dir_4way``, ``dir_2way`` or ``hat_switch``), else ``None``. The input is a button like "
+            "any other. The direction describes the control and tells nothing about the HID input that the input is "
+            "mapped to: ``InputEvent.hid_index`` and ``DeviceInfo.hid_hats`` tell that.")
         .def("__repr__", [](const Input& self) { return "<Input id='" + std::string(self.id) + "'>"; });
 
     // --- Feedback ---
@@ -174,9 +198,11 @@ void bind_device_info(nb::module_& m) {
 
     nb::class_<ScreenFeedback>(m, "ScreenFeedback",
                                "Describes a streamable screen on a device.\n\n"
-                               "The object is invalid (``width`` is 0) when the screen parameters are\n"
-                               "missing or malformed. ``width`` and ``height`` give the frame size that\n"
-                               "``DashStreamer.stream_frame`` expects.")
+                               "The object is invalid (``is_valid`` False) when the width or height is\n"
+                               "missing, malformed or 0. ``width`` and ``height`` give the frame size that\n"
+                               "``DashStreamer.stream_frame`` expects. ``max_mouse_suppressed_areas`` can rise\n"
+                               "after the device appears: re-read it on a device info change, or pass the areas\n"
+                               "anyway and the device applies what it takes.")
         .def_prop_ro(
             "id", [](const ScreenFeedback& self) { return std::string(self.id); },
             "Unique identifier for this screen feedback.")
@@ -191,12 +217,16 @@ void bind_device_info(nb::module_& m) {
             "pixel_format", [](const ScreenFeedback& self) { return self.pixel_format; },
             "Pixel format that the screen expects.")
         .def_prop_ro(
+            "max_mouse_suppressed_areas", [](const ScreenFeedback& self) { return self.max_mouse_suppressed_areas; },
+            "Areas a streamed frame takes on this screen, at most MAX_MOUSE_SUPPRESSED_AREAS; 0 while unknown\n"
+            "or unsupported.")
+        .def_prop_ro(
             "is_valid", [](const ScreenFeedback& self) { return self.isValid(); },
             "True if this object was successfully constructed from a compatible Feedback.")
         .def_static("from_feedback", &ScreenFeedback::fromFeedback, nb::arg("feedback"), nb::keep_alive<0, 1>(),
                     "Construct a ScreenFeedback from a generic Feedback.\n\n"
-                    "Always check ``is_valid`` on the returned object; it will be False if\n"
-                    "the given feedback is not a screen feedback.")
+                    "Always check ``is_valid`` on the returned object; it is False on a type mismatch,\n"
+                    "or when the width or height is missing, malformed or 0.")
         .def("__repr__", [](const ScreenFeedback& self) {
             return "<ScreenFeedback id='" + std::string(self.id) + "' width=" + std::to_string(self.width) +
                    " height=" + std::to_string(self.height) + ">";
@@ -246,6 +276,29 @@ void bind_device_info(nb::module_& m) {
             return "<HidButtonInput mappings=" + std::to_string(self.mappings.size()) + ">";
         });
 
+    // --- HidHatInput ---
+
+    nb::enum_<HatMode>(m, "HatMode", "Directions that a HID hat switch reports.")
+        .value("four_way", HatMode::four_way, "up, right, down and left. HID values 0 to 3, in that order.")
+        .value("eight_way", HatMode::eight_way, "All eight directions. The HID value is the HatDirection value.");
+
+    nb::class_<HidHatInput>(m, "HidHatInput",
+                            "HID hat switch mapping information for one hat exposed by the device.\n\n"
+                            "In four_way mode exactly one active direction gives that direction. In eight_way mode "
+                            "two adjacent active cardinal directions also give the diagonal between them. Any other "
+                            "combination, such as opposite directions, reports centered.")
+        .def_prop_ro(
+            "mode", [](const HidHatInput& self) { return self.mode; }, "Directions that this hat reports.")
+        .def_prop_ro(
+            "directions",
+            [](nb::handle self) { return castViews(nb::cast<const HidHatInput&>(self).directions, self); },
+            "HidButtonInput of each of the eight directions, indexed by ``HatDirection.value``. A direction that "
+            "``mode`` does not report has no mappings. A mapped input is any button of the device.")
+        .def("__repr__", [](const HidHatInput& self) {
+            return std::string(self.mode == HatMode::eight_way ? "<HidHatInput mode=eight_way>"
+                                                               : "<HidHatInput mode=four_way>");
+        });
+
     // --- DeviceInfo (held via shared_ptr<const DeviceInfo>) ---
 
     nb::class_<DeviceInfo>(m, "DeviceInfo", "Complete device information for one connected Simucube device.")
@@ -288,6 +341,16 @@ void bind_device_info(nb::module_& m) {
         .def_prop_ro(
             "inputs", [](nb::handle self) { return castViews(nb::cast<const DeviceInfo&>(self).getInputs(), self); },
             "List of all input channels on this device.")
+        .def(
+            "get_input_by_event_id",
+            [](const DeviceInfo& self, uint16_t event_id) -> std::optional<Input> {
+                const Input& input = self.getInputByEventId(event_id);
+                if (!input) return std::nullopt;
+                return input;
+            },
+            nb::arg("event_id"), nb::keep_alive<0, 1>(),
+            "Return the input whose ``event_id`` equals ``event_id``, or ``None`` if this device has none.\n\n"
+            ":param event_id: ``InputEvent.input_id`` of a button event of this device.")
         .def_prop_ro(
             "feedbacks",
             [](nb::handle self) { return castViews(nb::cast<const DeviceInfo&>(self).getFeedbacks(), self); },
@@ -308,6 +371,11 @@ void bind_device_info(nb::module_& m) {
             "hid_buttons",
             [](nb::handle self) { return castViews(nb::cast<const DeviceInfo&>(self).getHidButtonInput(), self); },
             "List of HID button mappings exposed by this device.")
+        .def_prop_ro(
+            "hid_hats",
+            [](nb::handle self) { return castViews(nb::cast<const DeviceInfo&>(self).getHidHatInput(), self); },
+            "List of HID hat switch mappings exposed by this device, in report order. A HID hat has no index in "
+            "``hid_buttons``.")
         .def_prop_ro(
             "usb_info", [](const DeviceInfo& self) { return self.getUsbInfo(); },
             "USB HID information for this device.")

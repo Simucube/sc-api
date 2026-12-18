@@ -10,8 +10,10 @@ With this API you can:
 - send telemetry to Tuner and to the devices,
 - give and read simulator state data,
 - control the RGB lights of a device,
-- stream dashboard frames to a wheel display,
-- read every button press and release of a device as an event stream.
+- stream dashboard frames to a wheel display, and keep the touches on the buttons of the frames from
+  moving the PC mouse pointer,
+- read every button press and release, and the touch panel states, of a device as an event stream,
+- check whether the running Tuner is older than this API version supports.
 
 The implementation uses C++17 and supports only Windows. Python bindings are available.
 
@@ -26,14 +28,15 @@ arrives later, possibly with different communication methods that make external 
 Currently we attempt to keep backwards compatibility with future Tuner versions, but we do not
 guarantee it yet. A newer Tuner version usually supports an older API version. An older Tuner
 version does not necessarily support a newer API version, and its feature set can be limited. A
-Tuner that is too old for the API version gives no session at all.
+Tuner with an incompatible protocol gives no session at all. For the oldest supported Tuner version,
+see "Check the Tuner version" in [docs/GettingStarted.md](docs/GettingStarted.md).
 
 Version 1.0 will be the first stable version. From that version onwards, the ABI between the API
 and Simucube Tuner stays stable. An application that is released against a stable version keeps
 working, and it does not have to follow every Tuner and API update. New features arrive, and old
 features stay backwards compatible.
 
-Currently supported Tuner version: [Simucube Tuner 3.2.0](https://downloads.simucube.com/SimucubeTunerSetup-3.2.0.exe)
+Currently supported Tuner version: [Simucube Tuner 3.3.0](https://downloads.simucube.com/SimucubeTunerSetup-3.3.0.exe)
 
 With the [Simucube API tools](https://downloads.simucube.com/sc-api-tools-2025-12-19.7z) you can view the available variable data, the device information and the sim data.
 You can also create simple effect pipelines to test the features. The tools read all information through the API and display it.
@@ -58,8 +61,8 @@ cmake --install build --config Release
 The install tree keeps integration simple for all build systems:
 
 - All headers are below one directory, `<install-dir>/include`.
-- All object code is in one library, `<install-dir>/lib/sc-api`. Cryptography
-  and network code are already inside it.
+- All object code is in one library, `<install-dir>/lib/sc-api`. Network code
+  is already inside it.
 - Package config files for CMake (`find_package(sc-api)`) and for pkg-config
   are installed too, but they are not necessary.
 
@@ -116,6 +119,11 @@ Pull requests are welcome.
   telemetry and effect pipeline data.
 - **Command** — a BSON request and reply protocol over TCP. Used for two-way asynchronous
   communication and for configuration.
+- **Contact point** — one finger on a touch panel.
+- **Touch** — starts when a contact point goes down on a touch panel with no other contact point
+  down, and ends when all contact points lift. A touch event is one report of the panel state.
+- **Mouse suppressed area** — a screen rectangle sent with a streamed frame. A touch that starts in
+  it does not move the PC mouse pointer.
 
 
 # Features {#Features}
@@ -134,6 +142,8 @@ a configuration changes.
 - **Device session ID**, which the API uses in many places. It changes between sessions.
 - The device connection hierarchy.
 - The physical controls of the device, and the inputs or feedbacks that each control connects to.
+  A composite control is the parent of its parts: a `funky_switch` control has a `dir_4way` child
+  for its directions, a `button` child for its push and a `rot_enc` child for its encoder.
 - The intended role of each input, which gives its default use.
 - The physical limits of each feedback.
 - The HID input that each input connects to.
@@ -144,8 +154,8 @@ Variables are the fast changing values from Tuner and from the connected devices
 definitions are session specific.
 
 The variables are in shared memory, and the backend writes each one atomically. It does not sample
-different variables at the same instant, because that keeps the latency at a minimum. Two values can
-therefore be up to 2 ms apart. Average latency of variable data is less than 1 ms.
+different variables at the same instant, so two values can be up to 2 ms apart. Average latency of
+variable data is less than 1 ms.
 
 A variable definition holds:
 - **name** — ASCII string, for example `ap.force_N`
@@ -154,9 +164,9 @@ A variable definition holds:
 
 ## Input events
 
-The input event stream reports each button transition that the backend finds. Variables give only
-the last value, so a press and a release between two reads are lost. The event stream keeps them.
-The stream is C++ only.
+The input event stream reports each button transition that the backend finds, and the state of a
+touch panel each time the device reports it. Variables give only the last value, so a press and a
+release between two reads are lost. The event stream keeps them.
 
 A reader that stops reading for a long time loses events. The next read call reports how many, and
 returns no events.
@@ -167,14 +177,65 @@ An event holds:
 - **device session id** — the device that owns the input, normally the physical device that holds
   the control. `FullInfo::getBySessionId` finds it in [device info](#device-info), which tells what
   the inputs of the device do. A button on a wheel reports the session id of that wheel.
-- **type** — currently `button_pressed` or `button_released`.
-- **input id** — the `event_id` of an input of that device. `DeviceInfo::getInputByEventId` finds
-  the input. The `event_id` does not change when the user remaps the button in Tuner.
+- **type** — `button_pressed`, `button_released` or `touch`.
+- **input id** — for a button event, the `event_id` of an input of that device;
+  `DeviceInfo::getInputByEventId` finds the input. The `event_id` does not change when the user
+  remaps the input in Tuner. For a touch event, the index of the touch panel within the device.
 - **hid index** — the HID input that the input was mapped to when the event happened, or
-  `k_input_event_no_hid_index` if it had none. For a button event it is the index into
-  `DeviceInfo::getHidButtonInput()` of the event's device. If that list is empty, use the list of
-  the device that `getParentSessionId()` names: the SC-link Hub reports the buttons of a wireless
+  `k_input_event_no_hid_index` if it had none. `decodeHidIndex` reads it. For a button event, bits
+  15..12 tell the kind of the HID input:
+
+  | Bits 15..12 | HID input | Other bits |
+  |---|---|---|
+  | `0x0` | HID button | 11..0: index into `DeviceInfo::getHidButtonInput()` |
+  | `0x1` | HID hat direction | 11..8: `HatDirection` value (8..15 reserved). 7..0: index into `DeviceInfo::getHidHatInput()` |
+  | `0x2`..`0xF` | reserved | `0xFFFF` is `k_input_event_no_hid_index` |
+
+  Ignore a kind that you do not know, and range-check the index against its list. Both lists are
+  those of the event's device. If the list is empty, use the list of the device that
+  `getParentSessionId()` names: the SC-link Hub reports the HID buttons and HID hats of a wireless
   wheel.
+- **payload** — empty for a button event. For a touch event, a `TouchEventPayload`, defined and
+  documented in [inc/sc-api/protocol/input_events.h](inc/sc-api/protocol/input_events.h).
+
+The `event_id` of an input is its source id: the number that the device sends for the input, before
+the user's mapping in Tuner. It does not change when the user remaps the input. The source ids 0 to
+127 are buttons. The source ids 128 to 159 are the directions of four hats: eight ids per hat, in
+the order of the `HatDirection` values. `decodeSourceId` reads a source id. A wheel can send any of
+its inputs as a hat direction, so the source id tells nothing about the control that the input is;
+`Input::control` and `Input::direction` tell that.
+
+An event changes the state of one input, and the baseline of an input is the bit variable that its
+`Input::variable` names. For a wireless wheel, that variable is on the SC-link Hub.
+
+A wheel also publishes the state of all its inputs by source id. `digital_inputs0` to
+`digital_inputs3` hold the buttons, one bit per button number. `hat_inputs0` to `hat_inputs3` hold
+the hat directions: one variable per hat, in which bit D is the `HatDirection` with value D. The
+SC-link Hub has them as `ww.digital_inputs0` to `ww.digital_inputs3` and `ww.hat_inputs0` to
+`ww.hat_inputs3` for a wireless wheel.
+
+Every digital input of a device is a button, also a direction of a directional control such as a
+D-pad or a funky switch. Device info describes the control: its `Control` has the type `dir_4way`,
+and `Input::direction` tells which `HatDirection` of the control each of its inputs is. A control of
+the type `hat_switch` means the same as `dir_4way`.
+
+What an input is on the device tells nothing about the HID input that it drives. The user's mapping
+in Tuner decides that: a direction of a directional control can drive a HID button, and any button
+can drive a HID hat direction. Device info lists the HID buttons of the report with
+`DeviceInfo::getHidButtonInput()` and its HID hat switches with `DeviceInfo::getHidHatInput()`. A
+`HidHatInput` has a `HatMode` and the inputs of each of its eight `HatDirection` slots; a direction
+that the mode does not report has no inputs. An event reports the input: a HID hat can still report
+centered, for example while the opposite direction is also held.
+
+Check `event.type` before you interpret `input_id`. A touch event is not a button event: its
+`input_id` is a panel index, not an `event_id`.
+
+**Migrating from a version before 0.9:** `hid_index` is no longer a plain index into
+`DeviceInfo::getHidButtonInput()`. Decode it with `decodeHidIndex` before you use it: an input that
+is mapped to a HID hat direction sends a button event with a `hid_index` of `0x1000` or more, which
+is outside the HID button list. An `event_id` can now be 128 or more: the input is then a hat
+direction, and its state is in `hat_inputs0` to `hat_inputs3` and not in `digital_inputs0` to
+`digital_inputs3`. The variable that `Input::variable` names holds the state of either kind.
 
 See [examples/input_events.cpp](examples/input_events.cpp) and the
 [InputEventReader documentation](inc/sc-api/input_events.h) for more information.
@@ -232,6 +293,14 @@ Dashboard streaming sends frames to a wheel display through shared memory. A str
 display appears in device info as a `screen` feedback. The feedback gives the frame size and the
 pixel format. The only currently supported pixel format is RGB565.
 
-The first sender that delivers a frame owns the device until that sender stops. The backend
-reports ownership and display progress back to every sender. Streaming needs control access. No
-dedicated streaming flag exists.
+The newest sender owns the device: a sender that starts or resumes sending frames takes the device
+from the current owner. The backend reports ownership and display progress back to every sender.
+A sender can set a target frame rate with `DashStreamer::setTargetFps`; a higher target trades picture
+quality for frame rate.
+Streaming needs control access: request `control_display`. Older Tuner versions do not grant it,
+but they still allow streaming for any control registration.
+
+A wheel with a touch panel can move the PC mouse pointer with a touch. A sender that draws buttons
+streams its frames with mouse suppressed areas, so that a touch on a button does not move the
+mouse. See "Stop button touches from moving the mouse" in
+[docs/GettingStarted.md](docs/GettingStarted.md) and [examples/touch_areas.cpp](examples/touch_areas.cpp).

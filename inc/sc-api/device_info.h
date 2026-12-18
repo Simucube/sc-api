@@ -19,11 +19,14 @@
 #ifndef SC_API_DEVICE_INFO_H_
 #define SC_API_DEVICE_INFO_H_
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "device.h"
@@ -58,7 +61,8 @@ struct Control {
 
     /** Id of the parent control
      *
-     * Most controls don't have parent
+     * Most controls don't have parent. A composite control is the parent of its parts: a funky_switch has a
+     * dir_4way child for its directions, a button child for its push and a rot_enc child for its encoder.
      */
     std::string_view parent_id;
 
@@ -73,6 +77,37 @@ struct Control {
 
     explicit operator bool() const { return !id.empty(); }
 };
+
+/** Direction of a directional control or of a HID hat switch, in compass order. */
+enum class HatDirection : uint8_t {
+    up         = 0,
+    up_right   = 1,
+    right      = 2,
+    down_right = 3,
+    down       = 4,
+    down_left  = 5,
+    left       = 6,
+    up_left    = 7,
+};
+
+/** Number of HatDirection values. */
+inline constexpr std::size_t k_hat_direction_count = 8;
+
+/** Name of a direction as device info spells it, such as "up_right". Empty for a value outside the enum. */
+constexpr std::string_view toString(HatDirection direction) {
+    constexpr std::string_view k_names[k_hat_direction_count] = {"up",   "up_right",  "right", "down_right",
+                                                                 "down", "down_left", "left",  "up_left"};
+    const auto                 index                          = static_cast<std::size_t>(direction);
+    return index < k_hat_direction_count ? k_names[index] : std::string_view{};
+}
+
+/** Direction that toString() names, or nullopt. */
+constexpr std::optional<HatDirection> hatDirectionFromString(std::string_view name) {
+    for (std::size_t i = 0; i < k_hat_direction_count; ++i) {
+        if (toString(static_cast<HatDirection>(i)) == name) return static_cast<HatDirection>(i);
+    }
+    return std::nullopt;
+}
 
 /** Input defines how user can communicate to PC
  */
@@ -100,13 +135,22 @@ struct Input {
 
     /** Id of this input in the input event stream. Absent if the stream does not report it.
      *
-     * Matches InputEvent::input_id for events of this device. For a button with event_id N, the
-     * state is bit `N % 32` of word `N / 32` of the `digital_inputs0` to `digital_inputs3`
-     * variables of the device that `variable` names (`ww.digital_inputs0` to `ww.digital_inputs3`
-     * on the SC-link Hub for a wireless wheel).
+     * Matches InputEvent::input_id of the button events of this device. The value is the source id
+     * of the input: the number that the device sends for it, before the user's mapping to a HID
+     * input. decodeSourceId() reads it: a button number, or a hat and its direction. The state of
+     * the input is the bit variable that `variable` names. The `digital_inputs` and `hat_inputs`
+     * variables hold the same state by source id.
      * @see sc-api/input_events.h
      */
     std::optional<uint16_t> event_id;
+
+    /** Direction that this input is on its control. Set only for an input of a directional control
+     *  (ControlType::dir_4way, dir_2way or hat_switch); absent for every other input.
+     *
+     * The input is a button like any other. The direction describes the control and tells nothing
+     * about the HID input that the input is mapped to.
+     */
+    std::optional<HatDirection> direction;
 
     explicit operator bool() const { return !id.empty(); }
 };
@@ -132,6 +176,42 @@ struct HidButtonInput {
     InputRole role = InputRole::unknown;
 
     std::vector<InputMapping> mappings;
+};
+
+/** Directions that a HID hat switch reports. */
+enum class HatMode : uint8_t {
+    /** up, right, down and left. HID values 0 to 3, in that order. */
+    four_way  = 0,
+    /** All eight directions. The HID value is the HatDirection value. */
+    eight_way = 1,
+};
+
+/** Name of a mode as device info spells it: "four_way" or "eight_way". */
+constexpr std::string_view toString(HatMode mode) {
+    return mode == HatMode::eight_way ? std::string_view{"eight_way"} : std::string_view{"four_way"};
+}
+
+/** Mode that toString() names, or nullopt. */
+constexpr std::optional<HatMode> hatModeFromString(std::string_view name) {
+    if (name == toString(HatMode::four_way)) return HatMode::four_way;
+    if (name == toString(HatMode::eight_way)) return HatMode::eight_way;
+    return std::nullopt;
+}
+
+/** One HID hat switch of the report
+ *
+ * The hat reports the direction of its active inputs. In four_way mode exactly one active
+ * direction gives that direction. In eight_way mode two adjacent active cardinal directions also
+ * give the diagonal between them. Any other combination, such as opposite directions, reports
+ * centered (HID value 0xF).
+ */
+struct HidHatInput {
+    HatMode mode = HatMode::four_way;
+
+    /** Device inputs and role of each direction, indexed by HatDirection. A direction that `mode`
+     *  does not report has no mappings. A mapped input is any button of the device, a direction of a
+     *  directional control or not. */
+    std::array<HidButtonInput, k_hat_direction_count> directions;
 };
 
 struct UsbDeviceInfo {
@@ -201,7 +281,9 @@ constexpr std::optional<DashPixelFormat> dashPixelFormatFromString(std::string_v
 
 /** Helper struct for accessing streamable screen feedback information
  *
- * Parses the BSON parameters from a FeedbackType::screen Feedback entry into screen geometry.
+ * Parses the BSON parameters of a FeedbackType::screen Feedback entry. max_mouse_suppressed_areas can rise after
+ * the device appears: re-read it on a device info change, or pass the areas anyway and the device applies what it
+ * takes.
  */
 struct ScreenFeedback {
     /** FeedbackType this typed view parses. Lets DeviceInfo::getTypedFeedbacks() select it. */
@@ -209,15 +291,16 @@ struct ScreenFeedback {
 
     std::string_view id;
     std::string_view control;
-    uint16_t         width        = 0;
-    uint16_t         height       = 0;
-    DashPixelFormat  pixel_format = DashPixelFormat::rgb565;
+    uint16_t         width              = 0;
+    uint16_t         height             = 0;
+    DashPixelFormat  pixel_format       = DashPixelFormat::rgb565;
+    uint16_t max_mouse_suppressed_areas = 0;  ///< At most k_max_mouse_suppressed_areas; 0 while unknown or unsupported
 
     /** Construct from a generic Feedback entry
      *
      * @param fb Feedback entry to parse (should have type FeedbackType::screen)
-     * @return ScreenFeedback with parsed geometry, or invalid (width == 0) on type mismatch or
-     *         missing/malformed parameters
+     * @return ScreenFeedback with the parsed values. Invalid (isValid false) on a type mismatch, or
+     *         when width or height is missing, malformed or 0.
      */
     static ScreenFeedback fromFeedback(const Feedback& fb);
 
@@ -242,7 +325,7 @@ public:
     const std::vector<Input>& getInputs() const { return d_.inputs_; }
     const Input&              getInput(std::string_view id) const;
 
-    /** Input whose event_id equals InputEvent::input_id. The result is false if there is none. */
+    /** Input whose event_id equals InputEvent::input_id of a button event. The result is false if there is none. */
     const Input& getInputByEventId(uint16_t event_id) const;
 
     const std::vector<Feedback>& getFeedbacks() const { return d_.feedbacks_; }
@@ -254,9 +337,9 @@ public:
     /** Get all feedbacks of FeedbackT's type, parsed into the typed view FeedbackT.
      *
      * Generic form of getRgbLights(). FeedbackT must provide:
-     *   - `static constexpr FeedbackType k_feedback_type` — the FeedbackType it represents,
-     *   - `static FeedbackT fromFeedback(const Feedback&)` — parses a Feedback's parameters,
-     *   - `bool isValid() const` — whether the parse produced a usable value.
+     *   - `static constexpr FeedbackType k_feedback_type` - the FeedbackType it represents,
+     *   - `static FeedbackT fromFeedback(const Feedback&)` - parses a Feedback's parameters,
+     *   - `bool isValid() const` - whether the parse produced a usable value.
      * Only valid parses are returned.
      */
     template <typename FeedbackT>
@@ -304,6 +387,10 @@ public:
     const std::vector<HidAxisInput>   getHidAxisInput() const { return d_.hid_axis_; }
     const std::vector<HidButtonInput> getHidButtonInput() const { return d_.hid_buttons_; }
 
+    /** HID hat switches of the report, in report order. Empty if the device reports no hats. A HID hat
+     *  has no index in getHidButtonInput(). */
+    const std::vector<HidHatInput> getHidHatInput() const { return d_.hid_hats_; }
+
     bool isValid() const { return !d_.uid_.empty(); }
 
     std::string_view getUid() const { return d_.uid_; }
@@ -349,6 +436,7 @@ private:
         std::vector<Feedback>        feedbacks_;
         std::vector<HidAxisInput>    hid_axis_;
         std::vector<HidButtonInput>  hid_buttons_;
+        std::vector<HidHatInput>     hid_hats_;
         std::optional<UsbDeviceInfo> usb_info_;
 
         const uint8_t* bson_     = nullptr;
